@@ -1,954 +1,485 @@
-# app.py: Device Gateway (owner panel, live SMS, send SMS), Postgres/Supabase storage
-#
-# Render Start Command:
-#   gunicorn --workers 1 --threads 8 app:app
-#
-# Render Environment variables:
-#   DATABASE_URL    = postgresql://postgres.<ref>:<password>@<pooler-host>:5432/postgres
-#   OWNER_PASSWORD  = your-owner-password
+"""
+SMS Forwarder server: Render par deploy, data Supabase (Postgres) me.
+"""
 
+import html
 import json
 import os
-import re
 import secrets
-import threading
 import time
 from functools import wraps
-from html import escape
-from pathlib import Path
 
-from flask import Flask, Response, jsonify, request
+from flask import Flask, request, jsonify, session, redirect, url_for, Response
 from sqlalchemy import create_engine, text
 
-BASE = Path(__file__).parent
-DATA = BASE / "data"
-DATA.mkdir(exist_ok=True)
+app = Flask(__name__)
+app.secret_key = "vansh_super_secret_key_2024"
 
-# ---------------- Database ----------------
-# DATABASE_URL (Supabase session pooler) is used on Render.
-# Without it, a local SQLite file is used (for testing only).
-DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+# ================= DATABASE (Hardcoded) =================
+# Tera Supabase Postgres connection string (brackets hata ke)
+DATABASE_URL = "postgresql://postgres.kickgoxoithdppjkmwgm:Vanshx6942x@aws-1-eu-central-1.pooler.supabase.com:5432/postgres"
+
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
-if not DATABASE_URL:
-    DATABASE_URL = "sqlite:///" + str(DATA / "gateway.db")
 
-engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_size=3, max_overflow=2)
+engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_size=5, max_overflow=10)
 
-with engine.begin() as _c:
-    _c.execute(text(
-        "CREATE TABLE IF NOT EXISTS kv (name TEXT PRIMARY KEY, data TEXT NOT NULL)"
-    ))
-    for _n in ("devices", "messages", "commands"):
-        _c.execute(text(
-            "INSERT INTO kv (name, data) VALUES (:n, '{}') ON CONFLICT (name) DO NOTHING"
-        ), {"n": _n})
+# ================= CONFIG =================
+OWNER_PASSWORD = "vanshx6942"
+ONLINE_WINDOW = 180  # 3 min online window
 
+# ================= DB INIT =================
+def init_db():
+    with engine.begin() as c:
+        c.execute(text("""
+            CREATE TABLE IF NOT EXISTS devices (
+                id SERIAL PRIMARY KEY,
+                name TEXT,
+                token TEXT UNIQUE,
+                last_seen INTEGER DEFAULT 0
+            )
+        """))
+        c.execute(text("""
+            CREATE TABLE IF NOT EXISTS messages (
+                id SERIAL PRIMARY KEY,
+                device TEXT,
+                sender TEXT,
+                body TEXT,
+                received_at INTEGER
+            )
+        """))
+        c.execute(text("""
+            CREATE TABLE IF NOT EXISTS config (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """))
+        # Default devices
+        for i in range(1, 7):
+            name = f"Device {i}"
+            row = c.execute(text("SELECT id FROM devices WHERE name = :n"), {"n": name}).first()
+            if not row:
+                c.execute(text(
+                    "INSERT INTO devices (name, token, last_seen) VALUES (:n, :t, 0)"
+                ), {"n": name, "t": secrets.token_hex(16)})
+        # Default api key
+        row = c.execute(text("SELECT value FROM config WHERE key = 'api_key'")).first()
+        if not row:
+            c.execute(text("INSERT INTO config (key, value) VALUES ('api_key', :v)"),
+                      {"v": secrets.token_hex(16)})
 
-def load(name):
+init_db()
+
+def cfg(key):
     with engine.connect() as c:
-        row = c.execute(text("SELECT data FROM kv WHERE name = :n"), {"n": name}).first()
-    return json.loads(row[0]) if row else {}
+        row = c.execute(text("SELECT value FROM config WHERE key = :k"), {"k": key}).first()
+        return row[0] if row else None
 
-
-def save(name, data):
+def set_cfg(key, value):
     with engine.begin() as c:
         c.execute(text(
-            "INSERT INTO kv (name, data) VALUES (:n, :d) "
-            "ON CONFLICT (name) DO UPDATE SET data = EXCLUDED.data"
-        ), {"n": name, "d": json.dumps(data)})
+            "INSERT INTO config (key, value) VALUES (:k, :v) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+        ), {"k": key, "v": value})
 
+def device_by_token(token):
+    if not token:
+        return None
+    with engine.connect() as c:
+        row = c.execute(text(
+            "SELECT id, name, last_seen FROM devices WHERE token = :t"
+        ), {"t": token}).first()
+        return {"id": row[0], "name": row[1], "last_seen": row[2]} if row else None
 
-# ---------------- Config ----------------
-OWNER_PASSWORD = os.environ.get("OWNER_PASSWORD", "changeme123")
-ONLINE_SEC = 60        # device is offline if no heartbeat/SMS within this many seconds
-MSG_KEEP = 300         # SMS kept per device
-SLUG_RE = re.compile(r"^[a-z0-9_-]{3,32}$")
-RESERVED = {"api", "device", "owner", "health", "favicon.ico"}
+def touch_device(dev_id):
+    with engine.begin() as c:
+        c.execute(text("UPDATE devices SET last_seen = :ts WHERE id = :id"),
+                  {"ts": int(time.time()), "id": dev_id})
 
-LOCK = threading.Lock()
-app = Flask(__name__)
+def is_connected(last_seen):
+    return bool(last_seen) and (time.time() - last_seen) <= ONLINE_WINDOW
 
+def load_devices():
+    with engine.connect() as c:
+        rows = c.execute(text("SELECT id, name, token, last_seen FROM devices ORDER BY id")).fetchall()
+        return [{"id": r[0], "name": r[1], "token": r[2], "last_seen": r[3]} for r in rows]
 
-# ---------------- Helpers ----------------
+# ================= CORS =================
+@app.after_request
+def add_cors_headers(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Device-Token"
+    return resp
 
-def now():
-    return time.time()
+# ================= PHONE -> SERVER =================
+@app.route("/")
+def home():
+    return "SMS Forwarder server is running."
 
+@app.route("/sms/heartbeat", methods=["POST"])
+def heartbeat():
+    dev = device_by_token(request.headers.get("X-Device-Token", ""))
+    if dev is None:
+        return jsonify({"error": "invalid device token"}), 403
+    touch_device(dev["id"])
+    return jsonify({"status": "ok", "device": dev["name"]})
 
-def guess_otp(body):
-    m = re.search(r"\b\d{4,8}\b", body or "")
-    return m.group(0) if m else None
+@app.route("/sms/ingest", methods=["POST"])
+def ingest_sms():
+    dev = device_by_token(request.headers.get("X-Device-Token", ""))
+    if dev is None:
+        return jsonify({"error": "invalid device token"}), 403
 
+    data = request.get_json(force=True, silent=True) or {}
+    with engine.begin() as c:
+        c.execute(text(
+            "INSERT INTO messages (device, sender, body, received_at) VALUES (:d, :s, :b, :ts)"
+        ), {"d": dev["name"], "s": data.get("sender", "unknown"),
+            "b": data.get("body", ""), "ts": int(time.time())})
+    touch_device(dev["id"])
+    return jsonify({"status": "stored", "device": dev["name"]}), 201
 
-def err(msg, code=400):
-    return jsonify({"error": msg}), code
+# ================= BOT / DASHBOARD API =================
+@app.route("/sms", methods=["GET"])
+def get_sms():
+    if request.args.get("key") != cfg("api_key"):
+        return jsonify({"error": "invalid api key"}), 403
 
+    device = request.args.get("device")
+    since_id = request.args.get("since_id")
 
-def default_slug(device_id):
-    s = device_id.lower()
-    return s if SLUG_RE.match(s) and s not in RESERVED else "dev-" + secrets.token_hex(3)
-
-
-def public(d):
-    return {k: v for k, v in d.items() if k != "token"}
-
-
-# ---------------- Auth ----------------
-
-def owner_required(fn):
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        pw = request.headers.get("X-Owner-Password", "")
-        if not secrets.compare_digest(pw, OWNER_PASSWORD):
-            return err("invalid owner password", 401)
-        return fn(*args, **kwargs)
-    return wrapper
-
-
-def device_auth(device_id, token, need_active=True):
-    """Checks device id and token. Call inside LOCK."""
-    d = load("devices").get(device_id or "")
-    if not d or not secrets.compare_digest(d.get("token", ""), token or ""):
-        return None, err("invalid device id or token", 401)
-    if need_active and d.get("status") != "active":
-        return None, err("device is pending approval or blocked", 403)
-    return d, None
-
-
-# =================================================================
-# DEVICE ROUTES (called by the Android app)
-# =================================================================
-
-@app.post("/device/register")
-def device_register():
-    b = request.get_json(silent=True) or {}
-    device_id = (b.get("device_id") or "").strip()
-    token = b.get("token") or ""
-    if not device_id or len(token) < 16:
-        return err("device_id and token (16+ chars) are required")
-    with LOCK:
-        devices = load("devices")
-        d = devices.get(device_id)
-        if d and not secrets.compare_digest(d["token"], token):
-            return err("this device_id is registered with another token", 409)
-        if not d:
-            d = {"device_id": device_id, "token": token, "slug": default_slug(device_id),
-                 "status": "pending", "created_at": now(), "last_seen": 0, "battery": None}
-        d["phone_number"] = (b.get("phone_number") or d.get("phone_number") or "").strip()
-        d["name"] = b.get("name") or d.get("name") or "Device"
-        d["model"] = b.get("model") or d.get("model") or ""
-        devices[device_id] = d
-        save("devices", devices)
-    return jsonify({"ok": True, "status": d["status"], "slug": d["slug"]})
-
-
-@app.post("/device/heartbeat")
-def device_heartbeat():
-    b = request.get_json(silent=True) or {}
-    with LOCK:
-        d, e = device_auth(b.get("device_id"), b.get("token"), need_active=False)
-        if e:
-            return e
-        devices = load("devices")
-        dev = devices[d["device_id"]]
-        dev["last_seen"] = now()
-        if b.get("battery") is not None:
-            dev["battery"] = b["battery"]
-        if b.get("phone_number"):
-            dev["phone_number"] = b["phone_number"].strip()
-        save("devices", devices)
-    return jsonify({"ok": True, "status": d["status"]})
-
-
-@app.post("/device/sms")
-def device_sms():
-    b = request.get_json(silent=True) or {}
-    with LOCK:
-        d, e = device_auth(b.get("device_id"), b.get("token"))
-        if e:
-            return e
-        body_text = b.get("body", "")
-        msgs = load("messages")
-        arr = msgs.get(d["device_id"], [])
-        arr.insert(0, {"id": secrets.token_hex(5), "from": b.get("from", ""), "body": body_text,
-                       "ts": now(), "otp": guess_otp(body_text)})
-        msgs[d["device_id"]] = arr[:MSG_KEEP]
-        save("messages", msgs)
-
-        devices = load("devices")
-        devices[d["device_id"]]["last_seen"] = now()
-        save("devices", devices)
-    return jsonify({"ok": True})
-
-
-@app.get("/device/poll")
-def device_poll():
-    """The app polls this every few seconds to pick up queued SMS commands."""
-    with LOCK:
-        d, e = device_auth(request.args.get("device_id"), request.args.get("token"))
-        if e:
-            return e
-        cmds = load("commands")
-        out = []
-        for cid, c in cmds.items():
-            if c["device_id"] == d["device_id"] and c["status"] == "queued":
-                c["status"] = "sent"
-                out.append({"id": cid, "action": c["action"], **c["payload"]})
-        save("commands", cmds)
-    return jsonify(out)
-
-
-@app.post("/device/result")
-def device_result():
-    b = request.get_json(silent=True) or {}
-    with LOCK:
-        d, e = device_auth(b.get("device_id"), b.get("token"))
-        if e:
-            return e
-        cmds = load("commands")
-        c = cmds.get(b.get("command_id", ""))
-        if not c or c["device_id"] != d["device_id"]:
-            return err("command not found", 404)
-        c["status"] = "done" if b.get("ok") else "failed"
-        c["result"] = {"ok": bool(b.get("ok")), "error": b.get("error", "")}
-        c["finished_at"] = now()
-        save("commands", cmds)
-    return jsonify({"ok": True})
-
-
-# =================================================================
-# OWNER APIs (header: X-Owner-Password)
-# =================================================================
-
-@app.post("/owner/login")
-def owner_login():
-    b = request.get_json(silent=True) or {}
-    if not secrets.compare_digest(b.get("password", ""), OWNER_PASSWORD):
-        return err("invalid password", 401)
-    return jsonify({"ok": True})
-
-
-@app.get("/api/devices")
-@owner_required
-def api_devices():
-    t = now()
-    out = []
-    for d in load("devices").values():
-        item = public(d)
-        item["online"] = (t - d.get("last_seen", 0)) < ONLINE_SEC
-        out.append(item)
-    return jsonify(sorted(out, key=lambda x: x.get("created_at", 0)))
-
-
-@app.post("/api/devices/<device_id>/<action>")
-@owner_required
-def api_device_action(device_id, action):
-    b = request.get_json(silent=True) or {}
-    with LOCK:
-        devices = load("devices")
-        d = devices.get(device_id)
-        if not d:
-            return err("device not found", 404)
-
-        if action == "approve":
-            d["status"] = "active"
-        elif action == "block":
-            d["status"] = "blocked"
-        elif action == "slug":
-            s = (b.get("slug") or "").strip().lower()
-            if not SLUG_RE.match(s) or s in RESERVED:
-                return err("slug must be 3-32 chars of a-z, 0-9, - or _, and not reserved")
-            if any(x.get("slug") == s for k, x in devices.items() if k != device_id):
-                return err("this slug is already in use", 409)
-            d["slug"] = s
-        elif action == "delete":
-            devices.pop(device_id)
-            save("devices", devices)
-            return jsonify({"ok": True})
+    with engine.connect() as c:
+        if device and since_id:
+            rows = c.execute(text(
+                "SELECT id, device, sender, body, received_at FROM messages "
+                "WHERE device = :d AND id > :sid ORDER BY id ASC"
+            ), {"d": device, "sid": int(since_id)}).fetchall()
+        elif device:
+            rows = c.execute(text(
+                "SELECT id, device, sender, body, received_at FROM messages "
+                "WHERE device = :d ORDER BY id DESC LIMIT :lim"
+            ), {"d": device, "lim": int(request.args.get("limit", 50))}).fetchall()
+        elif since_id:
+            rows = c.execute(text(
+                "SELECT id, device, sender, body, received_at FROM messages "
+                "WHERE id > :sid ORDER BY id ASC"
+            ), {"sid": int(since_id)}).fetchall()
         else:
-            return err("action must be approve | block | slug | delete")
+            rows = c.execute(text(
+                "SELECT id, device, sender, body, received_at FROM messages "
+                "ORDER BY id DESC LIMIT :lim"
+            ), {"lim": int(request.args.get("limit", 50))}).fetchall()
 
-        save("devices", devices)
-    return jsonify({"ok": True, "device": public(d)})
+    return jsonify([{
+        "id": r[0], "device": r[1], "sender": r[2], "body": r[3], "received_at": r[4]
+    } for r in rows])
 
+@app.route("/sms/live", methods=["GET"])
+def live_sms():
+    if request.args.get("key") != cfg("api_key"):
+        return jsonify({"error": "invalid api key"}), 403
+    device = request.args.get("device") or None
 
-@app.get("/api/devices/<device_id>/messages")
-@owner_required
-def api_device_messages(device_id):
-    since = float(request.args.get("since", 0) or 0)
-    msgs = load("messages").get(device_id, [])
-    return jsonify([m for m in msgs if m["ts"] > since][:100])
+    def stream():
+        with engine.connect() as c:
+            row = c.execute(text("SELECT MAX(id) FROM messages")).first()
+            last_id = row[0] if row and row[0] else 0
+        yield "event: connected\ndata: ok\n\n"
 
+        while True:
+            with engine.connect() as c:
+                if device:
+                    rows = c.execute(text(
+                        "SELECT id, device, sender, body, received_at FROM messages "
+                        "WHERE device = :d AND id > :sid ORDER BY id ASC"
+                    ), {"d": device, "sid": last_id}).fetchall()
+                else:
+                    rows = c.execute(text(
+                        "SELECT id, device, sender, body, received_at FROM messages "
+                        "WHERE id > :sid ORDER BY id ASC"
+                    ), {"sid": last_id}).fetchall()
+            for r in rows:
+                last_id = r[0]
+                yield f"data: {json.dumps({'id': r[0], 'device': r[1], 'sender': r[2], 'body': r[3], 'received_at': r[4]})}\n\n"
+            yield ": ping\n\n"
+            time.sleep(1)
 
-@app.get("/api/live")
-@owner_required
-def api_live():
-    """Latest SMS from all devices. The panel calls this when Refresh SMS is clicked."""
-    devices = load("devices")
-    rows = []
-    for dev_id, arr in load("messages").items():
-        dev = devices.get(dev_id, {})
-        for m in arr:
-            rows.append({**m, "device_id": dev_id,
-                         "device_name": dev.get("name", dev_id),
-                         "slug": dev.get("slug", dev_id)})
-    rows.sort(key=lambda x: x["ts"], reverse=True)
-    return jsonify(rows[:200])
+    return Response(stream(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
-
-@app.post("/api/send")
-@owner_required
-def api_send():
-    """Queues an SMS from a chosen device. The device picks it up on its next poll."""
-    b = request.get_json(silent=True) or {}
-    device_id = b.get("device_id") or ""
-    to = (b.get("to") or "").strip()
-    message = (b.get("message") or "").strip()
-    if not (device_id and to and message):
-        return err("device_id, to and message are required")
-    with LOCK:
-        d = load("devices").get(device_id)
-        if not d:
-            return err("device not found", 404)
-        if d.get("status") != "active":
-            return err("device is not active", 403)
-        cid = secrets.token_hex(6)
-        cmds = load("commands")
-        cmds[cid] = {"device_id": device_id, "action": "sms",
-                     "payload": {"to": to, "message": message},
-                     "status": "queued", "created_at": now(), "result": None}
-        save("commands", cmds)
-    return jsonify({"command_id": cid, "status": "queued"})
-
-
-@app.get("/api/command/<cid>")
-@owner_required
-def api_command(cid):
-    c = load("commands").get(cid)
-    if not c:
-        return err("not found", 404)
-    return jsonify({"id": cid, **c})
-
-
-@app.get("/api/sends")
-@owner_required
-def api_sends():
-    """Recent SMS sends (newest first) for the send history panel."""
-    devices = load("devices")
-    rows = []
-    for cid, c in load("commands").items():
-        if c.get("action") != "sms":
-            continue
-        dev = devices.get(c["device_id"], {})
-        rows.append({
-            "id": cid,
-            "device_id": c["device_id"],
-            "device_name": dev.get("name", c["device_id"]),
-            "to": c["payload"].get("to", ""),
-            "message": c["payload"].get("message", ""),
-            "status": c.get("status", ""),
-            "error": (c.get("result") or {}).get("error", ""),
-            "created_at": c.get("created_at", 0),
-        })
-    rows.sort(key=lambda x: x["created_at"], reverse=True)
-    return jsonify(rows[:50])
-
-
-@app.get("/health")
-def health():
-    return jsonify({"ok": True, "time": now()})
-
-
-# =================================================================
-# LIVE OTP PAGE: /<slug>   (example: /device1vanshx)
-# =================================================================
-
-DEVICE_PAGE = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>__DEVICE_NAME__ · Live</title>
-<style>
-:root{--bg:#07090d;--panel:#0f131b;--line:#1f2633;--txt:#e9edf5;--sub:#8b96a8;--ok:#36d399}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--txt);font-family:system-ui,Segoe UI,Roboto,sans-serif}
-.top{padding:18px 22px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:12px}
-.wrap{max-width:720px;margin:0 auto;padding:22px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:12px;animation:in .45s ease}
-@keyframes in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
-.otp{font-size:28px;font-weight:800;color:var(--ok);letter-spacing:3px}
-.sub{color:var(--sub);font-size:12px;margin-top:4px}
-.pulse{width:10px;height:10px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok);animation:p 1.2s infinite}
-@keyframes p{50%{opacity:.25}}
-.hidden{display:none !important}
-input,button{background:#000;color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:10px 14px;font-size:14px}
-button{cursor:pointer}
-</style></head>
-<body>
-<div class="top">
-  <div><b>__DEVICE_NAME__</b><div class="sub">ID __DEVICE_ID__ · __PHONE__</div></div>
-  <span class="pulse" title="live"></span>
-</div>
-<div class="wrap">
-  <div id="gate" class="card hidden">
-    <div class="sub" style="margin-bottom:8px">Owner password</div>
-    <input id="pw" type="password" placeholder="owner password" onkeydown="if(event.key==='Enter')unlock()">
-    <button onclick="unlock()">Unlock</button>
-  </div>
-  <div id="feed"></div>
-</div>
-<script>
-const DEVICE_ID = "__DEVICE_ID__";
-let PW = sessionStorage.getItem('dg_pw') || '';
-let since = 0;
-const seen = new Set();
-function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function unlock(){
-  PW = document.getElementById('pw').value;
-  sessionStorage.setItem('dg_pw', PW);
-  document.getElementById('gate').classList.add('hidden');
-  start();
-}
-async function poll(){
-  try{
-    const r = await fetch(`/api/devices/${encodeURIComponent(DEVICE_ID)}/messages?since=${since}`,
-                          {headers:{'X-Owner-Password':PW}});
-    if(r.status===401){
-      sessionStorage.removeItem('dg_pw');
-      document.getElementById('gate').classList.remove('hidden');
-      return;
-    }
-    const rows = await r.json();
-    rows.reverse().forEach(m => {
-      if(seen.has(m.id)) return;
-      seen.add(m.id);
-      since = Math.max(since, m.ts);
-      const el = document.createElement('div');
-      el.className = 'card';
-      el.innerHTML = (m.otp ? `<div class="otp">${esc(m.otp)}</div>` : '') +
-        `<div>${esc(m.body)}</div><div class="sub">${esc(m.from)} · ${new Date(m.ts*1000).toLocaleTimeString()}</div>`;
-      document.getElementById('feed').prepend(el);
-    });
-  }catch(e){}
-}
-let timer = null;
-function start(){ poll(); if(!timer) timer = setInterval(poll, 2000); }
-if(PW){ start(); } else { document.getElementById('gate').classList.remove('hidden'); }
-</script>
-</body></html>
+# ================= OWNER PANEL =================
+CSS = """
+*{box-sizing:border-box;font-family:'Share Tech Mono',monospace}
+body{background:#000;color:#00ff00;margin:0;padding:32px 16px}
+.wrap{max-width:900px;margin:0 auto}
+h1{font-size:26px;margin:0 0 4px;color:#00ff00;text-shadow:0 0 12px #00ff00;letter-spacing:2px}
+.sub{color:#008800;font-size:13px;margin-bottom:22px;letter-spacing:1px}
+.section{font-weight:600;margin:26px 0 10px;font-size:15px;color:#00ff00;text-transform:uppercase;letter-spacing:2px}
+.card{border:1px solid #004d00;background:rgba(0,20,0,0.6);border-radius:10px;padding:16px;margin-bottom:14px}
+.name{font-weight:600;font-size:16px;color:#00ff00;letter-spacing:1px}
+.label{color:#008800;font-size:12px;margin-top:6px;text-transform:uppercase}
+code{display:block;background:#000;color:#39ff7a;padding:10px 12px;border-radius:6px;font-size:12px;word-break:break-all;margin:8px 0;border:1px solid #004d00}
+button{background:transparent;color:#00ff00;border:1px solid #00ff00;border-radius:6px;padding:8px 14px;cursor:pointer;font-size:12px;font-family:inherit;text-transform:uppercase;letter-spacing:1px}
+button:hover{background:#00ff00;color:#000}
+select{padding:8px 10px;border:1px solid #00ff00;border-radius:6px;font-size:13px;background:#000;color:#00ff00;font-family:inherit}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.badge{display:inline-block;padding:4px 10px;border-radius:999px;font-size:11px;letter-spacing:1px;border:1px solid}
+.badge.on{color:#00ff00;border-color:#00ff00;box-shadow:0 0 10px rgba(0,255,0,0.35)}
+.badge.off{color:#ff3333;border-color:#ff3333}
+.api-card{border:1px solid #004d00;background:rgba(0,20,0,0.6);border-radius:10px;padding:16px;margin-bottom:12px}
+.api-card .endpoint{color:#fff;font-weight:bold;font-size:13px;margin-bottom:6px}
+.api-card pre{background:#000;color:#39ff7a;padding:10px;border-radius:6px;font-size:11px;overflow-x:auto;border:1px solid #004d00;margin:6px 0 0}
+#otp-modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.9);z-index:1000;padding:20px}
+#otp-modal.active{display:flex;align-items:center;justify-content:center}
+.otp-box{width:100%;max-width:700px;background:#000;border:1px solid #00ff00;border-radius:12px;padding:20px}
+.otp-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;border-bottom:1px solid #003300;padding-bottom:10px}
+.otp-terminal{background:#000;height:300px;overflow-y:auto;border:1px solid #003300;padding:10px;font-size:13px}
+.ping-line{color:#008800;font-size:11px;margin-bottom:4px}
+.ping-line.err{color:#ff3333}
+.otp-item{background:rgba(0,30,0,0.8);border-left:3px solid #00ff00;padding:10px;margin-bottom:10px}
+.otp-item .meta{color:#888;font-size:11px}
+.otp-item .body{color:#00ff00;font-size:14px;margin-top:4px;white-space:pre-wrap}
+.close-btn{border-color:#ff3333;color:#ff3333}
 """
 
-
-@app.get("/<slug>")
-def device_page(slug):
-    if slug in RESERVED:
-        return err("not found", 404)
-    dev = next((d for d in load("devices").values() if d.get("slug") == slug), None)
-    if not dev:
-        return err("device not found", 404)
-    html_out = (DEVICE_PAGE
-                .replace("__DEVICE_NAME__", escape(dev.get("name", "Device")))
-                .replace("__DEVICE_ID__", escape(dev["device_id"]))
-                .replace("__PHONE__", escape(dev.get("phone_number") or "no number")))
-    return Response(html_out, mimetype="text/html")
-
-
-# =================================================================
-# OWNER WEB PANEL (/)
-# =================================================================
-
-OWNER_HTML = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
+OWNER_PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Device Gateway · Owner</title>
-<style>
-:root{
-  --bg:#05070b; --panel:#0c1119; --panel2:#111826; --line:#1d2636;
-  --txt:#eef2f8; --sub:#8a96ab; --ok:#34d399; --bad:#ff5f6d; --warn:#f6b84a;
-  --acc:#6d8cff; --acc2:#9d6bff;
-}
-*{box-sizing:border-box}
-.hidden{display:none !important}
-body{margin:0;min-height:100vh;color:var(--txt);
-  font-family:Inter,ui-sans-serif,system-ui,Segoe UI,Roboto,sans-serif;
-  background:radial-gradient(1200px 600px at 10% -10%,rgba(109,140,255,.12),transparent 60%),
-             radial-gradient(900px 500px at 110% 0%,rgba(157,107,255,.10),transparent 60%),var(--bg)}
-header{position:sticky;top:0;z-index:10;display:flex;align-items:center;gap:14px;padding:16px 28px;
-  background:rgba(5,7,11,.75);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
-.logo{width:36px;height:36px;border-radius:11px;background:linear-gradient(135deg,var(--acc),var(--acc2));
-  box-shadow:0 8px 24px rgba(109,140,255,.35)}
-h1{font-size:16px;margin:0;font-weight:700;letter-spacing:.3px}
-.live{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--sub)}
-.wrap{max-width:1220px;margin:0 auto;padding:26px 24px 60px}
-.section-title{display:flex;align-items:center;gap:10px;margin:34px 0 14px;font-size:12px;color:var(--sub);
-  text-transform:uppercase;letter-spacing:1.4px;font-weight:700}
-.section-title::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--line),transparent)}
-.card{background:linear-gradient(180deg,rgba(255,255,255,.025),transparent),var(--panel);
-  border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:0 10px 30px rgba(0,0,0,.35);
-  transition:border-color .2s,transform .2s,box-shadow .2s}
-.card.hover:hover{border-color:var(--acc);transform:translateY(-3px);box-shadow:0 16px 40px rgba(109,140,255,.18)}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px}
-.stat b{display:block;font-size:28px;font-weight:800;letter-spacing:-.5px}
-.stat span{font-size:12px;color:var(--sub);text-transform:uppercase;letter-spacing:1px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
-.dev-top{display:flex;align-items:center;gap:10px}
-.avatar{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;font-weight:800;font-size:14px;
-  background:linear-gradient(135deg,#1b2436,#0c1119);border:1px solid var(--line)}
-.dname{font-weight:700;font-size:15px}
-.dot{width:8px;height:8px;border-radius:50%;background:#4b5566;display:inline-block}
-.dot.on{background:var(--ok);box-shadow:0 0 0 4px rgba(52,211,153,.15),0 0 12px var(--ok)}
-.sub{color:var(--sub);font-size:12px;margin-top:6px;word-break:break-all}
-.pill{display:inline-flex;align-items:center;gap:6px;font-size:11px;padding:3px 10px;border-radius:999px;
-  border:1px solid var(--line);color:var(--sub);text-transform:uppercase;letter-spacing:.6px;font-weight:600}
-.pill.pending{color:var(--warn);border-color:rgba(246,184,74,.45)}
-.pill.active,.pill.done,.pill.on{color:var(--ok);border-color:rgba(52,211,153,.45)}
-.pill.blocked,.pill.failed{color:var(--bad);border-color:rgba(255,95,109,.45)}
-.pill.queued,.pill.sent{color:var(--acc);border-color:rgba(109,140,255,.45)}
-input,select,textarea{width:100%;background:#05070b;color:var(--txt);border:1px solid var(--line);border-radius:12px;
-  padding:11px 13px;font-size:14px;outline:none;font-family:inherit}
-input:focus,select:focus,textarea:focus{border-color:var(--ok)}
-textarea{resize:vertical;min-height:90px}
-label{display:block;font-size:11px;color:var(--sub);text-transform:uppercase;letter-spacing:1px;margin:0 0 6px}
-.field{margin-bottom:14px}
-.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-button{background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:12px;padding:10px 16px;
-  cursor:pointer;font-size:13px;font-weight:600;font-family:inherit}
-button:hover{border-color:var(--acc)}
-button:disabled{opacity:.5;cursor:not-allowed}
-button.primary{background:linear-gradient(135deg,var(--acc),var(--acc2));border:none;color:#fff}
-button.ok{background:linear-gradient(135deg,#10b981,#34d399);border:none;color:#04150e}
-button.danger:hover{border-color:var(--bad);color:var(--bad)}
-button.ghost{background:transparent}
-button.sm{padding:6px 11px;font-size:12px;border-radius:10px}
-a.btn{text-decoration:none;color:var(--txt);background:var(--panel2);border:1px solid var(--line);
-  border-radius:12px;padding:10px 16px;font-size:13px;font-weight:600}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{padding:12px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
-th{color:var(--sub);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:1px}
-.otpv{color:var(--ok);font-weight:800;letter-spacing:1.5px}
-.tablewrap{overflow:auto;border-radius:12px}
-.empty{color:var(--sub);text-align:center;padding:26px 8px;font-size:13px}
-.ep-group{margin-bottom:22px}
-.ep-group h3{font-size:12px;color:var(--sub);text-transform:uppercase;letter-spacing:1.2px;margin:0 0 12px;font-weight:700}
-.ep-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
-.ep{background:#070a10;border:1px solid var(--line);border-radius:14px;padding:14px}
-.ep-head{display:flex;align-items:center;gap:10px;margin-bottom:8px}
-.m{font-size:10px;font-weight:800;padding:4px 8px;border-radius:7px;letter-spacing:.8px}
-.m.GET{background:rgba(109,140,255,.15);color:#9bb0ff}
-.m.POST{background:rgba(52,211,153,.13);color:var(--ok)}
-.ep-path{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;word-break:break-all;flex:1}
-.ep-desc{font-size:12px;color:var(--sub);margin-bottom:10px}
-.ep-body{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px;color:var(--ok);background:#000;
-  border:1px solid rgba(52,211,153,.25);border-radius:10px;padding:10px;white-space:pre-wrap;word-break:break-all;margin:0 0 10px}
-.ep .copy{width:100%}
-.toast{position:fixed;bottom:24px;right:24px;z-index:60;min-width:220px;padding:13px 16px;border-radius:14px;
-  background:rgba(17,24,38,.92);border:1px solid var(--line);display:none;font-size:13px}
-.toast.ok{border-color:rgba(52,211,153,.6)} .toast.bad{border-color:rgba(255,95,109,.6)}
-.drawer{background:var(--panel);border:1px solid var(--acc);border-radius:16px;padding:20px;margin-top:14px}
-.detail-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-.detail-head b{font-size:20px}
-.detail-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}
-.send-card{display:grid;grid-template-columns:1fr 1fr;gap:18px}
-@media (max-width:760px){.send-card{grid-template-columns:1fr}}
-.counter{font-size:11px;color:var(--sub);text-align:right;margin-top:-8px;margin-bottom:10px}
-.status-line{margin-top:12px;font-size:13px;color:var(--sub);min-height:20px}
-#login{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
-#login .card{width:360px;text-align:center}
-#login .logo{margin:0 auto 16px;width:52px;height:52px;border-radius:16px}
-</style></head>
-<body>
+<title>OWNER PANEL</title><style>__CSS__</style></head><body><div class="wrap">
+<h1>OWNER PANEL</h1>
+<div class="sub" id="summary">__SUMMARY__</div>
 
-<div id="login">
-  <div class="card">
-    <div class="logo"></div>
-    <h1 style="margin-bottom:6px">Device Gateway</h1>
-    <div class="sub" style="margin:0 0 18px">Owner password daalo</div>
-    <div class="field" style="text-align:left"><label>Password</label>
-      <input id="pw" type="password" placeholder="••••••••" onkeydown="if(event.key==='Enter')login()">
-    </div>
-    <button class="primary" style="width:100%" onclick="login()">Sign in</button>
-  </div>
+<div class="section">Quick Actions</div>
+<div class="card">
+  <button onclick="openOtpModal()">GET OTPs (Live)</button>
 </div>
 
-<div id="app" class="hidden">
-<header>
-  <div class="logo"></div>
-  <h1>Device Gateway · Owner</h1>
-  <div class="live"><span class="dot on"></span><span>Live</span></div>
-</header>
+<div class="section">Devices</div>
+__CARDS__
 
-<div class="wrap">
-
-  <div class="section-title">Overview</div>
-  <div class="stats" id="stats"></div>
-
-  <div class="section-title">Devices</div>
-  <div class="grid" id="devices"></div>
-  <div id="detail" class="drawer hidden"></div>
-
-  <div class="section-title">Live SMS</div>
-  <div class="card">
-    <div class="row" style="margin-bottom:14px">
-      <div style="flex:1;min-width:220px">
-        <select id="liveDev" onchange="refreshLive(true)"><option value="">All devices</option></select>
-      </div>
-      <button class="primary" id="refreshBtn" onclick="refreshLive(true)">Refresh SMS</button>
-      <span class="sub" style="margin:0" id="liveStamp">Abhi load nahi hua</span>
-    </div>
-    <div class="tablewrap">
-      <table>
-        <thead><tr><th>Time</th><th>Device</th><th>From</th><th>Message</th><th>OTP</th></tr></thead>
-        <tbody id="liveRows"></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="section-title">Send SMS</div>
-  <div class="card">
-    <div class="send-card">
-      <div>
-        <div class="field"><label>Device</label><select id="sendDev"></select></div>
-        <div class="field"><label>Recipient number</label><input id="sendTo" placeholder="+91 98765 43210"></div>
-        <div class="field">
-          <label>Message</label>
-          <textarea id="sendMsg" maxlength="480" placeholder="Message likho..." oninput="countChars()"></textarea>
-          <div class="counter" id="counter">0 / 480</div>
-        </div>
-        <button class="primary" style="width:100%" id="sendBtn" onclick="sendSms()">Send SMS</button>
-        <div class="status-line" id="sendStatus"></div>
-      </div>
-      <div>
-        <label>Recent sends</label>
-        <div class="tablewrap">
-          <table>
-            <thead><tr><th>Time</th><th>To</th><th>Device</th><th>Status</th></tr></thead>
-            <tbody id="sendRows"></tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <div class="section-title">API endpoints</div>
-  <div class="row" style="margin-bottom:14px">
-    <button class="ghost" onclick="copyAll()">Copy all endpoints</button>
-    <span class="sub" style="margin:0">Base URL: <span id="baseUrl"></span></span>
-  </div>
-  <div id="endpoints"></div>
-
+<div class="section">API Key</div>
+<div class="card">
+  <div class="label">Bot aur dashboard ke liye</div>
+  <code>__API_KEY__</code>
+  <form method="post" action="/owner/regenerate/api_key">
+    <button type="submit">Generate New API Key</button>
+  </form>
 </div>
+
+<div class="section">API Endpoints</div>
+__ENDPOINTS__
+
+<form method="post" action="/owner/logout">
+  <button type="submit">Logout</button>
+</form>
 </div>
-<div class="toast" id="toast"></div>
+
+<div id="otp-modal">
+  <div class="otp-box">
+    <div class="otp-header">
+      <h2 style="margin:0;color:#00ff00;font-size:16px;">LIVE OTP STREAM</h2>
+      <button class="close-btn" onclick="closeOtpModal()">CLOSE</button>
+    </div>
+    <div class="row">
+      <select id="otp-device-select">
+        <option value="">-- Select Device --</option>
+        __DEVICE_OPTIONS__
+      </select>
+      <button onclick="startStream()">START STREAM</button>
+    </div>
+    <div class="otp-terminal" id="otp-terminal">
+      <div class="ping-line">Device select karke START STREAM dabao...</div>
+    </div>
+  </div>
+</div>
 
 <script>
-let PW = sessionStorage.getItem('dg_pw') || '';
-let started = false, selected = null, devCache = [], optsKey = '';
-const $ = id => document.getElementById(id);
-const BASE = location.origin;
+const API_KEY = "__API_KEY__";
+let es = null;
 
-function toast(msg, ok=true){
-  const t = $('toast');
-  t.textContent = msg;
-  t.className = 'toast ' + (ok ? 'ok' : 'bad');
-  t.style.display = 'block';
-  clearTimeout(t._h);
-  t._h = setTimeout(() => t.style.display = 'none', 2800);
+function openOtpModal() {
+  document.getElementById('otp-modal').classList.add('active');
 }
-function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function ago(ts){
-  if(!ts) return '-';
-  const s = Math.max(0, Math.round(Date.now()/1000 - ts));
-  if(s < 60) return s + 's pehle';
-  if(s < 3600) return Math.round(s/60) + 'm pehle';
-  return new Date(ts*1000).toLocaleTimeString();
+function closeOtpModal() {
+  document.getElementById('otp-modal').classList.remove('active');
+  if (es) { es.close(); es = null; }
 }
-
-async function api(path, opts={}){
-  opts.headers = Object.assign({'Content-Type':'application/json','X-Owner-Password':PW}, opts.headers||{});
-  const r = await fetch(path, opts);
-  const j = await r.json().catch(()=>({}));
-  if(!r.ok) throw new Error(j.error || 'Request fail hua');
-  return j;
+function addLine(terminal, cls, text) {
+  const d = document.createElement('div');
+  d.className = cls;
+  d.textContent = text;
+  terminal.appendChild(d);
+  terminal.scrollTop = terminal.scrollHeight;
 }
-
-async function login(){
-  PW = $('pw').value;
-  try{
-    await api('/owner/login', {method:'POST', body: JSON.stringify({password: PW})});
-    sessionStorage.setItem('dg_pw', PW);
-    enter();
-  }catch(e){ toast('Password galat hai', false); }
-}
-
-function enter(){
-  $('login').classList.add('hidden');
-  $('app').classList.remove('hidden');
-  if(started) return;
-  started = true;
-  $('baseUrl').textContent = BASE;
-  renderEndpoints();
-  refreshDevices();
-  refreshSends();
-  refreshLive(false);
-  setInterval(() => { refreshDevices(); refreshSends(); }, 2000);
-}
-
-async function refreshDevices(){
-  try{
-    devCache = await api('/api/devices');
-    const online = devCache.filter(d => d.online).length;
-    const active = devCache.filter(d => d.status === 'active').length;
-    const pending = devCache.filter(d => d.status === 'pending').length;
-    $('stats').innerHTML = [
-      ['Devices', devCache.length], ['Online', online], ['Active', active], ['Pending', pending]
-    ].map(([k,v]) => `<div class="card stat"><b>${v}</b><span>${k}</span></div>`).join('');
-
-    $('devices').innerHTML = devCache.map((d, i) => `
-      <div class="card hover dev" style="cursor:pointer;${selected===d.device_id?'border-color:var(--acc)':''}"
-           onclick="selectDevice('${esc(d.device_id)}')">
-        <div class="dev-top">
-          <div class="avatar">${esc((d.name||'D').slice(0,2).toUpperCase())}</div>
-          <div style="flex:1;min-width:0">
-            <div class="dname">${esc(d.name)}</div>
-            <div class="sub" style="margin-top:2px"><span class="dot ${d.online?'on':''}"></span>
-              &nbsp;${d.online ? 'Online' : 'Offline'} · battery ${esc(d.battery ?? '--')}%</div>
-          </div>
-          <span class="pill ${esc(d.status)}">${esc(d.status)}</span>
-        </div>
-        <div class="sub">📱 ${esc(d.phone_number || 'number nahi')}</div>
-        <div class="sub">ID ${esc(d.device_id)}</div>
-        <div class="sub">Live page: /${esc(d.slug)}</div>
-      </div>`).join('') || '<div class="card empty">Abhi koi device nahi. App register karega to yahan dikhega.</div>';
-
-    const active2 = devCache.filter(d => d.status === 'active');
-    const opts = active2.map(d => `<option value="${esc(d.device_id)}">${esc(d.name)} (${esc(d.phone_number || d.device_id)})</option>`).join('');
-    if(opts !== optsKey){
-      optsKey = opts;
-      const cur = $('liveDev').value;
-      $('sendDev').innerHTML = opts || '<option value="">Koi active device nahi</option>';
-      $('liveDev').innerHTML = '<option value="">All devices</option>' + opts;
-      $('liveDev').value = cur;
-    }
-    if(selected) renderDetail();
-  }catch(e){}
-}
-
-function selectDevice(id){
-  selected = id;
-  $('detail').classList.remove('hidden');
-  renderDetail();
-  refreshDevices();
-}
-
-function renderDetail(){
-  const d = devCache.find(x => x.device_id === selected);
-  if(!d){ $('detail').classList.add('hidden'); selected = null; return; }
-  $('detail').innerHTML = `
-    <div class="detail-head">
-      <b>${esc(d.name)}</b>
-      <span class="pill ${esc(d.status)}">${esc(d.status)}</span>
-      <span class="pill ${d.online?'on':''}">${d.online?'online':'offline'}</span>
-    </div>
-    <div class="sub">📱 ${esc(d.phone_number || '-')} · model ${esc(d.model || '-')} · ID ${esc(d.device_id)}</div>
-    <div class="detail-actions">
-      ${d.status !== 'active' ? `<button class="ok sm" onclick="act('approve')">Approve</button>` : ''}
-      ${d.status !== 'blocked' ? `<button class="sm" onclick="act('block')">Block</button>` : ''}
-      <button class="danger sm" onclick="act('delete')">Delete</button>
-    </div>
-    <div class="row" style="margin-top:14px">
-      <input id="slugIn" value="${esc(d.slug)}" placeholder="slug" style="max-width:280px">
-      <button class="sm" onclick="setSlug()">Slug save</button>
-      <a class="btn" href="/${esc(d.slug)}" target="_blank">Live OTP page kholo</a>
-    </div>`;
-}
-
-async function act(action){
-  if(!selected) return;
-  if(action === 'delete' && !confirm('Is device aur uska data delete karna hai?')) return;
-  try{
-    await api(`/api/devices/${encodeURIComponent(selected)}/${action}`, {method:'POST'});
-    toast('Ho gaya: ' + action);
-    if(action === 'delete'){ selected = null; $('detail').classList.add('hidden'); }
-    refreshDevices();
-  }catch(e){ toast(e.message, false); }
-}
-
-async function setSlug(){
-  try{
-    const slug = $('slugIn').value.trim().toLowerCase();
-    await api(`/api/devices/${encodeURIComponent(selected)}/slug`, {method:'POST', body: JSON.stringify({slug})});
-    toast('Slug save: /' + slug);
-    refreshDevices();
-  }catch(e){ toast(e.message, false); }
-}
-
-async function refreshLive(manual){
-  const btn = $('refreshBtn');
-  if(manual){ btn.disabled = true; btn.textContent = 'Loading...'; }
-  try{
-    const dev = $('liveDev').value;
-    const rows = await api('/api/live');
-    const list = rows.filter(m => !dev || m.device_id === dev);
-    $('liveRows').innerHTML = list.map(m => `
-      <tr>
-        <td class="sub" style="margin:0">${new Date(m.ts*1000).toLocaleTimeString()}</td>
-        <td>${esc(m.device_name)}</td>
-        <td>${esc(m.from)}</td>
-        <td>${esc(m.body)}</td>
-        <td class="otpv">${esc(m.otp || '')}</td>
-      </tr>`).join('') || '<tr><td colspan="5" class="empty">Abhi koi SMS nahi.</td></tr>';
-    $('liveStamp').textContent = 'Last refresh: ' + new Date().toLocaleTimeString() + ' · ' + list.length + ' SMS';
-    if(manual) toast('SMS refresh ho gaye');
-  }catch(e){
-    if(manual) toast(e.message, false);
-  }finally{
-    if(manual){ btn.disabled = false; btn.textContent = 'Refresh SMS'; }
-  }
-}
-
-async function refreshSends(){
-  try{
-    const rows = await api('/api/sends');
-    $('sendRows').innerHTML = rows.map(s => `
-      <tr>
-        <td class="sub" style="margin:0">${ago(s.created_at)}</td>
-        <td>${esc(s.to)}</td>
-        <td>${esc(s.device_name)}</td>
-        <td><span class="pill ${esc(s.status)}">${esc(s.status)}</span>
-            ${s.error ? `<div class="sub">${esc(s.error)}</div>` : ''}</td>
-      </tr>`).join('') || '<tr><td colspan="4" class="empty">Abhi koi send nahi.</td></tr>';
-  }catch(e){}
-}
-
-function countChars(){
-  $('counter').textContent = $('sendMsg').value.length + ' / 480';
-}
-
-async function sendSms(){
-  const device_id = $('sendDev').value;
-  const to = $('sendTo').value.trim();
-  const message = $('sendMsg').value.trim();
-  if(!device_id || !to || !message){ toast('Device, number aur message bharo', false); return; }
-  const btn = $('sendBtn');
-  btn.disabled = true;
-  $('sendStatus').textContent = 'Queue ho gaya. Device ka wait...';
-  try{
-    const r = await api('/api/send', {method:'POST', body: JSON.stringify({device_id, to, message})});
-    for(let i = 0; i < 25; i++){
-      await new Promise(s => setTimeout(s, 1000));
-      const c = await api('/api/command/' + r.command_id);
-      if(c.status === 'done'){
-        $('sendStatus').textContent = 'SMS bhej diya.';
-        toast('SMS sent');
-        $('sendMsg').value = ''; countChars();
-        refreshSends();
-        return;
-      }
-      if(c.status === 'failed'){
-        const e = (c.result && c.result.error) || 'Send fail hua';
-        $('sendStatus').textContent = 'Fail: ' + e;
-        toast('Fail: ' + e, false);
-        refreshSends();
-        return;
-      }
-    }
-    $('sendStatus').textContent = 'Device ne abhi reply nahi diya. Poll karne par bhej dega.';
-    toast('Abhi bhi queue me hai', false);
-  }catch(e){
-    toast(e.message, false);
-  }finally{
-    btn.disabled = false;
-    refreshSends();
-  }
-}
-
-function endpointGroups(){
-  return [
-    {title: 'Device (Android app)', items: [
-      {m:'POST', p:'/device/register', d:'Phone register karo. Status (pending ya active) milega.',
-       b:'{"device_id":"...","token":"16+ chars","phone_number":"+91...","name":"...","model":"..."}'},
-      {m:'POST', p:'/device/heartbeat', d:'Keep-alive. Har 30-60 second me battery aur number bhejo.',
-       b:'{"device_id":"...","token":"...","battery":80,"phone_number":"+91..."}'},
-      {m:'POST', p:'/device/sms', d:'Incoming SMS server par bhejo.',
-       b:'{"device_id":"...","token":"...","from":"VM-HDFC","body":"Your OTP is 123456"}'},
-      {m:'GET',  p:'/device/poll?device_id=...&token=...', d:'Is phone ke queued SMS commands lo.', b:null},
-      {m:'POST', p:'/device/result', d:'Batao SMS bheja ya fail hua.',
-       b:'{"device_id":"...","token":"...","command_id":"...","ok":true,"error":""}'},
-    ]},
-    {title: 'Owner (header X-Owner-Password)', items: [
-      {m:'POST', p:'/owner/login', d:'Owner password check.', b:'{"password":"..."}'},
-      {m:'GET',  p:'/api/devices', d:'Sab devices aur online status.', b:null},
-      {m:'POST', p:'/api/devices/<device_id>/approve', d:'Pending device ko active karo.', b:null},
-      {m:'POST', p:'/api/devices/<device_id>/block', d:'Device block karo.', b:null},
-      {m:'POST', p:'/api/devices/<device_id>/slug', d:'Live OTP page ka naam badlo.', b:'{"slug":"device1vanshx"}'},
-      {m:'POST', p:'/api/devices/<device_id>/delete', d:'Device aur uska data delete karo.', b:null},
-      {m:'GET',  p:'/api/devices/<device_id>/messages?since=0', d:'Ek device ke SMS.', b:null},
-      {m:'GET',  p:'/api/live', d:'Sab devices ke latest 200 SMS.', b:null},
-      {m:'POST', p:'/api/send', d:'Active device se SMS queue karo.', b:'{"device_id":"...","to":"+91...","message":"..."}'},
-      {m:'GET',  p:'/api/command/<command_id>', d:'Ek queued SMS ka status.', b:null},
-      {m:'GET',  p:'/api/sends', d:'Recent sends (last 50).', b:null},
-    ]},
-    {title: 'Public', items: [
-      {m:'GET', p:'/', d:'Owner panel.', b:null},
-      {m:'GET', p:'/<slug>', d:'Device ka live OTP page, jaise /device1vanshx.', b:null},
-      {m:'GET', p:'/health', d:'Health check. UptimeRobot jaisi service se ping karwa sakte ho.', b:null},
-    ]},
-  ];
-}
-
-function renderEndpoints(){
-  $('endpoints').innerHTML = endpointGroups().map(g => `
-    <div class="ep-group">
-      <h3>${esc(g.title)}</h3>
-      <div class="ep-grid">
-        ${g.items.map(it => `
-          <div class="ep">
-            <div class="ep-head">
-              <span class="m ${it.m}">${it.m}</span>
-              <span class="ep-path">${esc(it.p)}</span>
-            </div>
-            <div class="ep-desc">${esc(it.d)}</div>
-            ${it.b ? `<pre class="ep-body">${esc(it.b)}</pre>` : ''}
-            <button class="copy sm" onclick="copyText('${esc(BASE + it.p)}')">URL copy karo</button>
-          </div>`).join('')}
-      </div>
-    </div>`).join('');
-}
-
-function copyText(t){
-  navigator.clipboard.writeText(t)
-    .then(() => toast('Copy ho gaya'))
-    .catch(() => toast('Copy fail hua', false));
-}
-
-function copyAll(){
-  const lines = [];
-  endpointGroups().forEach(g => {
-    lines.push('== ' + g.title + ' ==');
-    g.items.forEach(it => {
-      lines.push(it.m + ' ' + BASE + it.p);
-      if(it.b) lines.push('  body: ' + it.b);
-    });
-    lines.push('');
+function startStream() {
+  const device = document.getElementById('otp-device-select').value;
+  if (!device) { alert('Pehle device select karo'); return; }
+  const terminal = document.getElementById('otp-terminal');
+  terminal.innerHTML = '';
+  addLine(terminal, 'ping-line', 'Connecting to ' + device + '...');
+  if (es) es.close();
+  const url = '/sms/live?key=' + encodeURIComponent(API_KEY) + '&device=' + encodeURIComponent(device);
+  es = new EventSource(url);
+  es.addEventListener('connected', () => {
+    addLine(terminal, 'ping-line', '● CONNECTED. OTP ka wait...');
   });
-  copyText(lines.join('\n'));
+  es.onmessage = (e) => {
+    const d = JSON.parse(e.data);
+    const box = document.createElement('div');
+    box.className = 'otp-item';
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = d.device + ' | ' + d.sender + ' | ' + new Date(d.received_at * 1000).toLocaleTimeString();
+    const body = document.createElement('div');
+    body.className = 'body';
+    body.textContent = d.body;
+    box.append(meta, body);
+    terminal.appendChild(box);
+    terminal.scrollTop = terminal.scrollHeight;
+  };
+  es.onerror = () => addLine(terminal, 'ping-line err', 'Connection lost. Reconnect ho raha hai...');
 }
-
-if(PW){
-  api('/owner/login', {method:'POST', body: JSON.stringify({password: PW})})
-    .then(enter)
-    .catch(() => sessionStorage.removeItem('dg_pw'));
+function setBadge(el, on) {
+  el.className = 'badge ' + (on ? 'on' : 'off');
+  el.textContent = on ? '● CONNECTED' : '○ NOT CONNECTED';
 }
+async function refreshStatus() {
+  try {
+    const r = await fetch('/owner/status', { cache: 'no-store' });
+    if (!r.ok) return;
+    const list = await r.json();
+    let online = 0;
+    for (const d of list) {
+      if (d.connected) online++;
+      const badge = document.querySelector('[data-badge="' + d.id + '"]');
+      if (badge) setBadge(badge, d.connected);
+      const seen = document.querySelector('[data-seen="' + d.id + '"]');
+      if (seen) {
+        seen.textContent = 'Last seen: ' + (d.last_seen ? new Date(d.last_seen * 1000).toLocaleString() : 'never');
+      }
+    }
+    document.getElementById('summary').textContent = online + ' / ' + list.length + ' DEVICES CONNECTED';
+  } catch (e) {}
+}
+setInterval(refreshStatus, 5000);
 </script>
-</body></html>
-"""
+</body></html>"""
 
+LOGIN_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OWNER LOGIN</title><style>__CSS__</style></head><body><div class="wrap" style="max-width:340px;margin-top:80px">
+<h1>OWNER LOGIN</h1>
+<form method="post" action="/owner/login">
+<input type="password" name="password" placeholder="Owner password"
+ style="width:100%;padding:10px;border:1px solid #00ff00;border-radius:6px;box-sizing:border-box;background:#000;color:#00ff00;font-family:inherit">
+<button type="submit" style="margin-top:10px;width:100%">LOGIN</button>
+</form></div></body></html>"""
 
-@app.get("/")
-def owner_panel():
-    return Response(OWNER_HTML, mimetype="text/html")
+def owner_logged_in():
+    return session.get("owner_ok") is True
 
+def badge_html(dev_id, on):
+    cls = "on" if on else "off"
+    text = "● CONNECTED" if on else "○ NOT CONNECTED"
+    return f'<span class="badge {cls}" data-badge="{dev_id}">{text}</span>'
 
+def seen_text(ts):
+    if not ts:
+        return "Last seen: never"
+    return "Last seen: " + time.strftime("%d %b %H:%M:%S", time.gmtime(ts)) + " UTC"
+
+@app.route("/owner", methods=["GET"])
+def owner_page():
+    if not owner_logged_in():
+        return LOGIN_PAGE.replace("__CSS__", CSS)
+
+    devices = load_devices()
+    api_key = cfg("api_key")
+    online = sum(1 for d in devices if is_connected(d.get("last_seen")))
+
+    cards = ""
+    options = ""
+    for d in devices:
+        name = html.escape(d["name"])
+        dev_id = d["id"]
+        on = is_connected(d.get("last_seen"))
+        cards += (
+            '<div class="card">'
+            '<div class="row" style="justify-content:space-between;margin-bottom:0">'
+            f'<div class="name">{name}</div>'
+            f'{badge_html(dev_id, on)}'
+            '</div>'
+            f'<div class="label" data-seen="{dev_id}">{seen_text(d.get("last_seen"))}</div>'
+            '<div class="label" style="margin-top:12px">Device Token (phone app me paste karo)</div>'
+            f'<code>{d["token"]}</code>'
+            f'<form method="post" action="/owner/device/{dev_id}/regen">'
+            '<button type="submit">Generate New Token</button></form>'
+            '</div>'
+        )
+        options += f'<option value="{name}">{name}</option>'
+
+    endpoints = [
+        ("GET /sms?key=API_KEY", {"description": "Latest SMS list", "example": [
+            {"id": 1, "device": "Device 1", "sender": "+91...", "body": "OTP 123456", "received_at": 1700000000}]}),
+        ("POST /sms/ingest", {"headers": {"X-Device-Token": "DEVICE_TOKEN"},
+                              "body": {"sender": "+91...", "body": "SMS text"},
+                              "response": {"status": "stored", "device": "Device 1"}}),
+        ("POST /sms/heartbeat", {"headers": {"X-Device-Token": "DEVICE_TOKEN"},
+                                 "response": {"status": "ok", "device": "Device 1"}}),
+        ("GET /sms/live?key=API_KEY&device=Device 1", {"description": "SSE live stream"}),
+    ]
+    endpoints_html = "".join(
+        f'<div class="api-card"><div class="endpoint">{html.escape(ep)}</div>'
+        f'<pre>{html.escape(json.dumps(ex, indent=2))}</pre></div>'
+        for ep, ex in endpoints
+    )
+
+    return (OWNER_PAGE
+            .replace("__CSS__", CSS)
+            .replace("__SUMMARY__", f"{online} / {len(devices)} DEVICES CONNECTED")
+            .replace("__CARDS__", cards)
+            .replace("__API_KEY__", api_key)
+            .replace("__DEVICE_OPTIONS__", options)
+            .replace("__ENDPOINTS__", endpoints_html))
+
+@app.route("/owner/status", methods=["GET"])
+def owner_status():
+    if not owner_logged_in():
+        return jsonify({"error": "login required"}), 401
+    return jsonify([
+        {
+            "id": d["id"],
+            "name": d["name"],
+            "connected": is_connected(d.get("last_seen")),
+            "last_seen": d.get("last_seen") or 0,
+        }
+        for d in load_devices()
+    ])
+
+@app.route("/owner/login", methods=["POST"])
+def owner_login():
+    if request.form.get("password") == OWNER_PASSWORD:
+        session["owner_ok"] = True
+    return redirect(url_for("owner_page"))
+
+@app.route("/owner/logout", methods=["POST"])
+def owner_logout():
+    session.clear()
+    return redirect(url_for("owner_page"))
+
+@app.route("/owner/regenerate/api_key", methods=["POST"])
+def regen_api_key():
+    if owner_logged_in():
+        set_cfg("api_key", secrets.token_hex(16))
+    return redirect(url_for("owner_page"))
+
+@app.route("/owner/device/<int:dev_id>/regen", methods=["POST"])
+def regen_device(dev_id):
+    if owner_logged_in():
+        with engine.begin() as c:
+            c.execute(text("UPDATE devices SET token = :t, last_seen = 0 WHERE id = :id"),
+                      {"t": secrets.token_hex(16), "id": dev_id})
+    return redirect(url_for("owner_page"))
+
+# ================= STARTUP =================
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 3000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
