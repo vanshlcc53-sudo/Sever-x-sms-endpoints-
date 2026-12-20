@@ -1,0 +1,4 @@
+flask
+sqlalchemy
+psycopg[binary]
+gunicorn
