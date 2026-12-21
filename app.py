@@ -7,7 +7,6 @@ import json
 import os
 import secrets
 import time
-from functools import wraps
 
 from flask import Flask, request, jsonify, session, redirect, url_for, Response
 from sqlalchemy import create_engine, text
@@ -16,7 +15,6 @@ app = Flask(__name__)
 app.secret_key = "vansh_super_secret_key_2024"
 
 # ================= DATABASE (Hardcoded) =================
-# Tera Supabase Postgres connection string (brackets hata ke)
 DATABASE_URL = "postgresql://postgres.kickgoxoithdppjkmwgm:Vanshx6942x@aws-1-eu-central-1.pooler.supabase.com:5432/postgres"
 
 if DATABASE_URL.startswith("postgres://"):
@@ -26,7 +24,7 @@ engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_size=5, max_overfl
 
 # ================= CONFIG =================
 OWNER_PASSWORD = "vanshx6942"
-ONLINE_WINDOW = 180  # 3 min online window
+
 
 # ================= DB INIT =================
 def init_db():
@@ -54,7 +52,6 @@ def init_db():
                 value TEXT
             )
         """))
-        # Default devices
         for i in range(1, 7):
             name = f"Device {i}"
             row = c.execute(text("SELECT id FROM devices WHERE name = :n"), {"n": name}).first()
@@ -62,7 +59,6 @@ def init_db():
                 c.execute(text(
                     "INSERT INTO devices (name, token, last_seen) VALUES (:n, :t, 0)"
                 ), {"n": name, "t": secrets.token_hex(16)})
-        # Default api key
         row = c.execute(text("SELECT value FROM config WHERE key = 'api_key'")).first()
         if not row:
             c.execute(text("INSERT INTO config (key, value) VALUES ('api_key', :v)"),
@@ -70,10 +66,12 @@ def init_db():
 
 init_db()
 
+
 def cfg(key):
     with engine.connect() as c:
         row = c.execute(text("SELECT value FROM config WHERE key = :k"), {"k": key}).first()
         return row[0] if row else None
+
 
 def set_cfg(key, value):
     with engine.begin() as c:
@@ -81,6 +79,7 @@ def set_cfg(key, value):
             "INSERT INTO config (key, value) VALUES (:k, :v) "
             "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
         ), {"k": key, "v": value})
+
 
 def device_by_token(token):
     if not token:
@@ -91,18 +90,18 @@ def device_by_token(token):
         ), {"t": token}).first()
         return {"id": row[0], "name": row[1], "last_seen": row[2]} if row else None
 
+
 def touch_device(dev_id):
     with engine.begin() as c:
         c.execute(text("UPDATE devices SET last_seen = :ts WHERE id = :id"),
                   {"ts": int(time.time()), "id": dev_id})
 
-def is_connected(last_seen):
-    return bool(last_seen) and (time.time() - last_seen) <= ONLINE_WINDOW
 
 def load_devices():
     with engine.connect() as c:
         rows = c.execute(text("SELECT id, name, token, last_seen FROM devices ORDER BY id")).fetchall()
         return [{"id": r[0], "name": r[1], "token": r[2], "last_seen": r[3]} for r in rows]
+
 
 # ================= CORS =================
 @app.after_request
@@ -111,10 +110,12 @@ def add_cors_headers(resp):
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Device-Token"
     return resp
 
+
 # ================= PHONE -> SERVER =================
 @app.route("/")
 def home():
     return "SMS Forwarder server is running."
+
 
 @app.route("/sms/heartbeat", methods=["POST"])
 def heartbeat():
@@ -123,6 +124,7 @@ def heartbeat():
         return jsonify({"error": "invalid device token"}), 403
     touch_device(dev["id"])
     return jsonify({"status": "ok", "device": dev["name"]})
+
 
 @app.route("/sms/ingest", methods=["POST"])
 def ingest_sms():
@@ -139,12 +141,12 @@ def ingest_sms():
     touch_device(dev["id"])
     return jsonify({"status": "stored", "device": dev["name"]}), 201
 
+
 # ================= BOT / DASHBOARD API =================
 @app.route("/sms", methods=["GET"])
 def get_sms():
     if request.args.get("key") != cfg("api_key"):
         return jsonify({"error": "invalid api key"}), 403
-
     device = request.args.get("device")
     since_id = request.args.get("since_id")
 
@@ -173,6 +175,7 @@ def get_sms():
     return jsonify([{
         "id": r[0], "device": r[1], "sender": r[2], "body": r[3], "received_at": r[4]
     } for r in rows])
+
 
 @app.route("/sms/live", methods=["GET"])
 def live_sms():
@@ -207,6 +210,72 @@ def live_sms():
     return Response(stream(), mimetype="text/event-stream",
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+
+# ================= NEW: ALL DEVICES =================
+@app.route("/api/all/sms", methods=["GET"])
+def api_all_sms():
+    if request.args.get("key") != cfg("api_key"):
+        return jsonify({"error": "invalid api key"}), 403
+    limit = int(request.args.get("limit", 200))
+    since_id = request.args.get("since_id")
+    device = request.args.get("device")
+
+    with engine.connect() as c:
+        if since_id:
+            rows = c.execute(text(
+                "SELECT id, device, sender, body, received_at FROM messages "
+                "WHERE id > :sid ORDER BY id ASC LIMIT :lim"
+            ), {"sid": int(since_id), "lim": limit}).fetchall()
+        elif device:
+            rows = c.execute(text(
+                "SELECT id, device, sender, body, received_at FROM messages "
+                "WHERE device = :d ORDER BY id DESC LIMIT :lim"
+            ), {"d": device, "lim": limit}).fetchall()
+        else:
+            rows = c.execute(text(
+                "SELECT id, device, sender, body, received_at FROM messages "
+                "ORDER BY id DESC LIMIT :lim"
+            ), {"lim": limit}).fetchall()
+
+    return jsonify([{
+        "id": r[0], "device": r[1], "sender": r[2], "body": r[3], "received_at": r[4]
+    } for r in rows])
+
+
+@app.route("/api/all/live", methods=["GET"])
+def api_all_live():
+    if request.args.get("key") != cfg("api_key"):
+        return jsonify({"error": "invalid api key"}), 403
+    device = request.args.get("device") or None
+
+    def stream():
+        with engine.connect() as c:
+            row = c.execute(text("SELECT MAX(id) FROM messages")).first()
+            last_id = row[0] if row and row[0] else 0
+        yield "event: connected\ndata: ok\n\n"
+
+        while True:
+            with engine.connect() as c:
+                if device:
+                    rows = c.execute(text(
+                        "SELECT id, device, sender, body, received_at FROM messages "
+                        "WHERE device = :d AND id > :sid ORDER BY id ASC"
+                    ), {"d": device, "sid": last_id}).fetchall()
+                else:
+                    rows = c.execute(text(
+                        "SELECT id, device, sender, body, received_at FROM messages "
+                        "WHERE id > :sid ORDER BY id ASC"
+                    ), {"sid": last_id}).fetchall()
+            for r in rows:
+                last_id = r[0]
+                yield f"data: {json.dumps({'id': r[0], 'device': r[1], 'sender': r[2], 'body': r[3], 'received_at': r[4]})}\n\n"
+            yield ": ping\n\n"
+            time.sleep(1)
+
+    return Response(stream(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 # ================= OWNER PANEL =================
 CSS = """
 *{box-sizing:border-box;font-family:'Share Tech Mono',monospace}
@@ -223,9 +292,6 @@ button{background:transparent;color:#00ff00;border:1px solid #00ff00;border-radi
 button:hover{background:#00ff00;color:#000}
 select{padding:8px 10px;border:1px solid #00ff00;border-radius:6px;font-size:13px;background:#000;color:#00ff00;font-family:inherit}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
-.badge{display:inline-block;padding:4px 10px;border-radius:999px;font-size:11px;letter-spacing:1px;border:1px solid}
-.badge.on{color:#00ff00;border-color:#00ff00;box-shadow:0 0 10px rgba(0,255,0,0.35)}
-.badge.off{color:#ff3333;border-color:#ff3333}
 .api-card{border:1px solid #004d00;background:rgba(0,20,0,0.6);border-radius:10px;padding:16px;margin-bottom:12px}
 .api-card .endpoint{color:#fff;font-weight:bold;font-size:13px;margin-bottom:6px}
 .api-card pre{background:#000;color:#39ff7a;padding:10px;border-radius:6px;font-size:11px;overflow-x:auto;border:1px solid #004d00;margin:6px 0 0}
@@ -282,6 +348,7 @@ __ENDPOINTS__
     <div class="row">
       <select id="otp-device-select">
         <option value="">-- Select Device --</option>
+        <option value="__ALL__">📡 ALL DEVICES (Live)</option>
         __DEVICE_OPTIONS__
       </select>
       <button onclick="startStream()">START STREAM</button>
@@ -315,13 +382,20 @@ function startStream() {
   if (!device) { alert('Pehle device select karo'); return; }
   const terminal = document.getElementById('otp-terminal');
   terminal.innerHTML = '';
-  addLine(terminal, 'ping-line', 'Connecting to ' + device + '...');
+  addLine(terminal, 'ping-line', 'Connecting...');
   if (es) es.close();
-  const url = '/sms/live?key=' + encodeURIComponent(API_KEY) + '&device=' + encodeURIComponent(device);
+
+  let url;
+  if (device === '__ALL__') {
+    url = '/sms/live?key=' + encodeURIComponent(API_KEY);
+    addLine(terminal, 'ping-line', '● CONNECTED to ALL DEVICES. OTP ka wait...');
+  } else {
+    url = '/sms/live?key=' + encodeURIComponent(API_KEY) + '&device=' + encodeURIComponent(device);
+    addLine(terminal, 'ping-line', '● CONNECTED to ' + device + '. OTP ka wait...');
+  }
+
   es = new EventSource(url);
-  es.addEventListener('connected', () => {
-    addLine(terminal, 'ping-line', '● CONNECTED. OTP ka wait...');
-  });
+
   es.onmessage = (e) => {
     const d = JSON.parse(e.data);
     const box = document.createElement('div');
@@ -338,29 +412,6 @@ function startStream() {
   };
   es.onerror = () => addLine(terminal, 'ping-line err', 'Connection lost. Reconnect ho raha hai...');
 }
-function setBadge(el, on) {
-  el.className = 'badge ' + (on ? 'on' : 'off');
-  el.textContent = on ? '● CONNECTED' : '○ NOT CONNECTED';
-}
-async function refreshStatus() {
-  try {
-    const r = await fetch('/owner/status', { cache: 'no-store' });
-    if (!r.ok) return;
-    const list = await r.json();
-    let online = 0;
-    for (const d of list) {
-      if (d.connected) online++;
-      const badge = document.querySelector('[data-badge="' + d.id + '"]');
-      if (badge) setBadge(badge, d.connected);
-      const seen = document.querySelector('[data-seen="' + d.id + '"]');
-      if (seen) {
-        seen.textContent = 'Last seen: ' + (d.last_seen ? new Date(d.last_seen * 1000).toLocaleString() : 'never');
-      }
-    }
-    document.getElementById('summary').textContent = online + ' / ' + list.length + ' DEVICES CONNECTED';
-  } catch (e) {}
-}
-setInterval(refreshStatus, 5000);
 </script>
 </body></html>"""
 
@@ -374,18 +425,10 @@ LOGIN_PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <button type="submit" style="margin-top:10px;width:100%">LOGIN</button>
 </form></div></body></html>"""
 
+
 def owner_logged_in():
     return session.get("owner_ok") is True
 
-def badge_html(dev_id, on):
-    cls = "on" if on else "off"
-    text = "● CONNECTED" if on else "○ NOT CONNECTED"
-    return f'<span class="badge {cls}" data-badge="{dev_id}">{text}</span>'
-
-def seen_text(ts):
-    if not ts:
-        return "Last seen: never"
-    return "Last seen: " + time.strftime("%d %b %H:%M:%S", time.gmtime(ts)) + " UTC"
 
 @app.route("/owner", methods=["GET"])
 def owner_page():
@@ -394,38 +437,39 @@ def owner_page():
 
     devices = load_devices()
     api_key = cfg("api_key")
-    online = sum(1 for d in devices if is_connected(d.get("last_seen")))
+    base_url = request.host_url.rstrip("/")
 
     cards = ""
     options = ""
     for d in devices:
         name = html.escape(d["name"])
         dev_id = d["id"]
-        on = is_connected(d.get("last_seen"))
+        token = d["token"]
+        dev_enc = name.replace(" ", "%20")
+        past_url = f"{base_url}/sms?key={api_key}&device={dev_enc}"
+        live_url = f"{base_url}/sms/live?key={api_key}&device={dev_enc}"
+
         cards += (
             '<div class="card">'
-            '<div class="row" style="justify-content:space-between;margin-bottom:0">'
             f'<div class="name">{name}</div>'
-            f'{badge_html(dev_id, on)}'
-            '</div>'
-            f'<div class="label" data-seen="{dev_id}">{seen_text(d.get("last_seen"))}</div>'
-            '<div class="label" style="margin-top:12px">Device Token (phone app me paste karo)</div>'
-            f'<code>{d["token"]}</code>'
+            f'<div class="label">Device Token</div>'
+            f'<code>{token}</code>'
             f'<form method="post" action="/owner/device/{dev_id}/regen">'
             '<button type="submit">Generate New Token</button></form>'
+            '<div class="label" style="margin-top:12px">Past SMS Endpoint (Termux/Browser)</div>'
+            f'<code>{past_url}</code>'
+            '<div class="label" style="margin-top:8px">Live SMS Endpoint (Termux)</div>'
+            f'<code>{live_url}</code>'
             '</div>'
         )
         options += f'<option value="{name}">{name}</option>'
 
     endpoints = [
-        ("GET /sms?key=API_KEY", {"description": "Latest SMS list", "example": [
-            {"id": 1, "device": "Device 1", "sender": "+91...", "body": "OTP 123456", "received_at": 1700000000}]}),
+        ("GET /api/all/sms?key=API_KEY", {"description": "All devices past SMS"}),
+        ("GET /api/all/live?key=API_KEY", {"description": "All devices live SSE stream"}),
+        ("POST /sms/heartbeat", {"headers": {"X-Device-Token": "DEVICE_TOKEN"}}),
         ("POST /sms/ingest", {"headers": {"X-Device-Token": "DEVICE_TOKEN"},
-                              "body": {"sender": "+91...", "body": "SMS text"},
-                              "response": {"status": "stored", "device": "Device 1"}}),
-        ("POST /sms/heartbeat", {"headers": {"X-Device-Token": "DEVICE_TOKEN"},
-                                 "response": {"status": "ok", "device": "Device 1"}}),
-        ("GET /sms/live?key=API_KEY&device=Device 1", {"description": "SSE live stream"}),
+                              "body": {"sender": "+91...", "body": "SMS text"}}),
     ]
     endpoints_html = "".join(
         f'<div class="api-card"><div class="endpoint">{html.escape(ep)}</div>'
@@ -435,25 +479,12 @@ def owner_page():
 
     return (OWNER_PAGE
             .replace("__CSS__", CSS)
-            .replace("__SUMMARY__", f"{online} / {len(devices)} DEVICES CONNECTED")
+            .replace("__SUMMARY__", f"{len(devices)} DEVICES")
             .replace("__CARDS__", cards)
             .replace("__API_KEY__", api_key)
             .replace("__DEVICE_OPTIONS__", options)
             .replace("__ENDPOINTS__", endpoints_html))
 
-@app.route("/owner/status", methods=["GET"])
-def owner_status():
-    if not owner_logged_in():
-        return jsonify({"error": "login required"}), 401
-    return jsonify([
-        {
-            "id": d["id"],
-            "name": d["name"],
-            "connected": is_connected(d.get("last_seen")),
-            "last_seen": d.get("last_seen") or 0,
-        }
-        for d in load_devices()
-    ])
 
 @app.route("/owner/login", methods=["POST"])
 def owner_login():
@@ -461,16 +492,19 @@ def owner_login():
         session["owner_ok"] = True
     return redirect(url_for("owner_page"))
 
+
 @app.route("/owner/logout", methods=["POST"])
 def owner_logout():
     session.clear()
     return redirect(url_for("owner_page"))
+
 
 @app.route("/owner/regenerate/api_key", methods=["POST"])
 def regen_api_key():
     if owner_logged_in():
         set_cfg("api_key", secrets.token_hex(16))
     return redirect(url_for("owner_page"))
+
 
 @app.route("/owner/device/<int:dev_id>/regen", methods=["POST"])
 def regen_device(dev_id):
@@ -479,6 +513,7 @@ def regen_device(dev_id):
             c.execute(text("UPDATE devices SET token = :t, last_seen = 0 WHERE id = :id"),
                       {"t": secrets.token_hex(16), "id": dev_id})
     return redirect(url_for("owner_page"))
+
 
 # ================= STARTUP =================
 if __name__ == "__main__":
